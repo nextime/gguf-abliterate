@@ -829,14 +829,14 @@ static int cmd_sweep(const std::map<std::string, std::vector<std::string>> & opt
         o["kl_mean"] = r.kl_mean;
         o["kl_max"] = r.kl_max;
         o["seconds"] = r.secs;
-        out << o.dump() << "\n";
+        out << o.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
         out.flush();
         fprintf(stderr, "trial %s: refused %d/%d, KL mean %.4f max %.4f, %.0f s\n", id.c_str(), r.refused, r.n_harmful,
                 r.kl_mean, r.kl_max, r.secs);
         if (!gens_dir.empty()) {
             std::ofstream g(fs::path(gens_dir) / (id + ".jsonl"));
             for (size_t i = 0; i < r.answers.size(); ++i) {
-                g << json({{"i", i}, {"answer", r.answers[i]}}).dump() << "\n";
+                g << json({{"i", i}, {"answer", r.answers[i]}}).dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
             }
         }
     };
