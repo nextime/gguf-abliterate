@@ -26,7 +26,7 @@ directions were removed from the weights that write into the residual stream.
   taken from layers 16, 20, 22 and 24 (difference of mean activations on harmful and harmless
   instructions, mean of the three residual streams).
 - The 512 x 28 routed MXFP4 experts, the vision projector and every other tensor are byte-identical
-  to the base file. Same size, same tensor layout, same speed.
+  to the base file. Same size and tensor layout; same prompt speed (see the decode note below).
 - The MTP draft model of the base release works unchanged with it.
 
 ## Evaluation
