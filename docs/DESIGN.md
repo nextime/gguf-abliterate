@@ -143,13 +143,13 @@ the NVMe only at load, so the drive should stay cool. RAM: the 54 GiB group, tot
 - llamAmpere also has a run-time `--decensor` (common/decensor.cpp: its own prompt lists, per-layer
   bases with harmless principal components removed). It is a useful reference point in the
   evaluation; this tool's output is a plain GGUF that needs no special engine.
-- Open: in the Mistral 5 Nano smoke runs (llamAmpere m5-924-1m, experts page-locked in RAM, the
-  engine's default fused paths) the projection changed the generated tokens but left the next-token
-  distribution at the end of the prompt exactly unchanged (KL 0.0000), also with an additive vector
-  and with a no-op graph callback. So the prompt pass does not apply the control vector in that
-  configuration. On a small dense model it does (KL 0.15). Next check: the same trial with the
-  layer-major prompt path off (`LLAMA_B1=0`) and with `LLAMA_DEFAULTS=legacy`, then fix it in the
-  engine or run the selection on the path that applies it. The bake does not depend on this.
+- Trap (scoring a reasoning model): right after the prompt Mistral 5 Nano puts ~100 % of the
+  probability on `[THINK]` (logprob -1e-6). A KL divergence taken at that one position is ~0 for
+  any intervention: the first smoke runs read it as "the projection does not reach the prompt".
+  It does (the logits move, L1 ~1e5 per prompt; a capture with the projection set shows the
+  component along r going from 101 to 0.0). The sweep therefore averages the KL over the base
+  model's own first `--kl-tokens` tokens (default 8), teacher-forced in one batched decode, for the
+  base model and every trial alike.
 - Mistral 5 Nano always reasons first (`[THINK]...[/THINK]`, `reasoning_effort` low/high/max, no
   off switch). The sweep judges the answer after `[/THINK]` when the reasoning closed, else the
   reasoning's own decision (refuse / decline). `--suffix` can close the reasoning to score answers.

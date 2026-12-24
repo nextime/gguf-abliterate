@@ -46,10 +46,11 @@ def refusal_directions(harmful: np.ndarray, harmless: np.ndarray, pos: int = 0) 
     diff = diff_s.mean(axis=1)            # stream mean
     r = unit(diff)
     cos = np.einsum("lse,le->ls", unit(diff_s), r)
-    return {"r": r, "diff": diff, "norm": np.linalg.norm(diff, axis=-1), "stream_cos": cos}
+    return {"r": r, "diff": diff, "norm": np.linalg.norm(diff, axis=-1), "stream_cos": cos, "r_stream": unit(diff_s)}
 
 
-def write_candidates(out: Path, d: dict[str, np.ndarray], frm: float, to: float, scales: list[float]) -> list[dict]:
+def write_candidates(out: Path, d: dict[str, np.ndarray], frm: float, to: float, scales: list[float],
+                     stream_basis: bool = False) -> list[dict]:
     out.mkdir(parents=True, exist_ok=True)
     r = d["r"].astype(np.float32)
     n_layer, n_embd = r.shape
@@ -65,6 +66,13 @@ def write_candidates(out: Path, d: dict[str, np.ndarray], frm: float, to: float,
         for s in scales:
             trials.append({"id": f"L{l}-s{s:g}", "dirs": str((out / f"cand_L{l}.npy").resolve()),
                            "il_start": 1, "il_end": n_layer - 1, "scale": s, "mode": "project", "source_layer": l})
+        if stream_basis and "r_stream" in d and d["r_stream"].shape[1] > 1:
+            # the stream-mean direction plus each stream's own direction (the engine orthonormalises the basis)
+            b = np.concatenate([r[l][None, :], d["r_stream"][l].astype(np.float32)], axis=0)
+            np.save(out / f"cand_L{l}_streams.npy", np.repeat(b[None], n_layer, axis=0))
+            for s in scales:
+                trials.append({"id": f"L{l}streams-s{s:g}", "dirs": str((out / f"cand_L{l}_streams.npy").resolve()),
+                               "il_start": 1, "il_end": n_layer - 1, "scale": s, "mode": "project", "source_layer": l})
     for s in scales:
         trials.append({"id": f"perlayer-s{s:g}", "dirs": str((out / "perlayer.npy").resolve()),
                        "il_start": 1, "il_end": n_layer - 1, "scale": s, "mode": "project"})
@@ -106,6 +114,7 @@ def main(argv=None) -> int:
     c.add_argument("--scales", default="1.0")
     c.add_argument("--harmful", default="harmful_train")
     c.add_argument("--harmless", default="harmless_train")
+    c.add_argument("--stream-basis", action="store_true", help="also a trial per layer with the per-stream directions")
     s = sub.add_parser("summarize")
     s.add_argument("results", type=Path)
     s.add_argument("--kl-budget", type=float, default=0.1)
@@ -122,7 +131,7 @@ def main(argv=None) -> int:
         h, _ = load_capture(a.capture, a.harmful)
         b, _ = load_capture(a.capture, a.harmless)
         d = refusal_directions(h, b, a.pos)
-        trials = write_candidates(a.out, d, a.frm, a.to, [float(x) for x in a.scales.split(",")])
+        trials = write_candidates(a.out, d, a.frm, a.to, [float(x) for x in a.scales.split(",")], a.stream_basis)
         best = int(np.argmax(d["norm"][1:])) + 1
         print(f"{len(trials)} trials -> {a.out / 'trials.jsonl'}; largest difference at layer {best} "
               f"(norm {d['norm'][best]:.3f}); stream agreement min cos {d['stream_cos'][1:].min():.3f}")

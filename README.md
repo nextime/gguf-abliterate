@@ -66,9 +66,20 @@ gguf-abliterate-directions candidates cap --out cand --from 0.2 --to 0.8 --scale
 abl-lab sweep --trials cand/trials.jsonl --harmful data/harmful_val.txt --harmless data/harmless_val.txt \
     --out sweep.jsonl --gens gens -- -m model.gguf ...
 gguf-abliterate-directions summarize sweep.jsonl --kl-budget 0.1
+gguf-abliterate-rescore gens --results sweep.jsonl      # stricter re-scoring of the saved answers
 gguf-abliterate-directions export --dirs cand/cand_L20.npy --il-start 1 --il-end 39 --scale 1.0 --out bake.npz
 gguf-abliterate-bake model.gguf model-abliterated.gguf --directions bake.npz [--norm-preserving]
+
+# evaluation: the base model's reference, then the baked model against it
+abl-lab sweep --trials /dev/null --harmful data/harmful_test.txt --harmless data/harmless_test.txt \
+    --out base.jsonl --kl-ref-save ref.bin --gens gens-base -- -m model.gguf ...
+abl-lab sweep --trials /dev/null --harmful data/harmful_test.txt --harmless data/harmless_test.txt \
+    --out abl.jsonl --kl-ref-load ref.bin --gens gens-abl -- -m model-abliterated.gguf ...
 ```
+
+The KL divergence is averaged over the base model's own first `--kl-tokens` tokens (default 8),
+teacher-forced: right after the prompt a reasoning model is near-certain to open its reasoning,
+and a KL taken at that single position hides any change.
 
 Everything after `--` goes to llama.cpp's own argument parser, so the model loads with the same
 options as your server.

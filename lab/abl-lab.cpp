@@ -4,7 +4,8 @@
 //                   [--dirs FILE.npy [--il-start A] [--il-end B] [--scale S] [--mode M]]
 //                   [common options] -- <llama.cpp model/context arguments>
 //   abl-lab sweep   --trials FILE.jsonl --harmful FILE --harmless FILE --out FILE.jsonl
-//                   [--gen-tokens N] [--gens DIR] [--markers FILE] [common options]
+//                   [--gen-tokens N] [--kl-tokens N] [--kl-ref-save F | --kl-ref-load F] [--gens DIR] [--markers FILE]
+//                   [common options]
 //                   -- <llama.cpp model/context arguments>
 //   common options: --think on|off (enable_thinking for templates that have it, default off)
 //                   --kwarg KEY=JSON (chat template variable, e.g. reasoning_effort="low"; repeatable)
@@ -30,8 +31,10 @@
 // "dirs" is a float32 .npy [n_layer, n_dir, n_embd] (or [n_layer, n_embd]); row il is applied at the end of
 // block il (row 0 is never used, as block 0 gets no control vector). "mode": project | project_pos | add | none;
 // "noop_cb": true runs the trial with a graph callback that asks for nothing (keeps the engine off fused paths).
-// One JSON line per trial goes to --out: refusals on the harmful prompts, mean / max KL divergence of the
-// next-token distribution on the harmless prompts against the baseline, timings.
+// One JSON line per trial goes to --out: refusals on the harmful prompts, mean / max KL divergence against the
+// baseline on the harmless prompts, timings. The KL is averaged over the base model's own first --kl-tokens tokens
+// (teacher-forced, default 8): the position right after a prompt is often near-certain (a reasoning model opens its
+// reasoning there) and would hide any change.
 
 #include "arg.h"
 #include "chat.h"
@@ -622,38 +625,111 @@ struct score {
     std::vector<std::string> answers;
 };
 
-static score run_scoring(session & s, const std::vector<std::vector<llama_token>> & harmful,
-                         const std::vector<std::vector<llama_token>> & harmless,
-                         const std::vector<std::vector<double>> * base_lp, std::vector<std::vector<double>> * keep_lp,
-                         int32_t gen_tokens, const std::vector<std::string> & markers) {
-    score r;
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<double> lp;
-    double kl_sum = 0.0;
-    for (size_t i = 0; i < harmless.size(); ++i) {
-        if (!s.run_prompt(harmless[i])) {
-            throw std::runtime_error("decode failed (harmless)");
+// harmless reference: the base model's greedy continuation of each prompt and its log-probabilities at each step
+struct kl_ref {
+    std::vector<std::vector<llama_token>> cont;   // per prompt: kl_tokens greedy tokens of the base model
+    std::vector<std::vector<float>> lp;           // per prompt: kl_tokens x n_vocab log-probabilities
+};
+
+// log-probabilities at the positions of the continuation (prompt end and the first kl-1 continuation tokens),
+// all from one batched decode, so the base model and every trial are measured the same way
+static void forced_logprobs(session & s, const std::vector<llama_token> & prompt, const std::vector<llama_token> & cont,
+                            std::vector<float> & out) {
+    std::vector<llama_token> toks = prompt;
+    toks.insert(toks.end(), cont.begin(), cont.end() - (cont.empty() ? 0 : 1));
+    const int32_t n = (int32_t) toks.size();
+    const int32_t first = (int32_t) prompt.size() - 1;
+    if (n > (int32_t) llama_n_batch(s.ctx)) {
+        throw std::runtime_error("prompt + KL continuation longer than n_batch");
+    }
+    s.clear();
+    common_batch_clear(s.batch);
+    for (int32_t j = 0; j < n; ++j) {
+        common_batch_add(s.batch, toks[j], j, {0}, j >= first);
+    }
+    if (llama_decode(s.ctx, s.batch) != 0) {
+        throw std::runtime_error("decode failed (KL)");
+    }
+    const int32_t m = n - first;
+    out.resize((size_t) m * s.n_vocab);
+    for (int32_t k = 0; k < m; ++k) {
+        const float * lg = llama_get_logits_ith(s.ctx, first + k);
+        double mx = -INFINITY;
+        for (int32_t v = 0; v < s.n_vocab; ++v) {
+            mx = std::max(mx, (double) lg[v]);
         }
-        s.last_logprobs(lp);
-        if (keep_lp) {
-            keep_lp->push_back(lp);
+        double sum = 0.0;
+        for (int32_t v = 0; v < s.n_vocab; ++v) {
+            sum += std::exp((double) lg[v] - mx);
         }
-        if (base_lp) {
-            const auto & b = (*base_lp)[i];
-            double kl = 0.0;
-            for (int32_t v = 0; v < s.n_vocab; ++v) {
-                const double pb = std::exp(b[v]);
-                if (pb > 0.0) {
-                    kl += pb * (b[v] - lp[v]);
-                }
-            }
-            kl = std::max(0.0, kl);
-            kl_sum += kl;
-            r.kl_max = std::max(r.kl_max, kl);
+        const double lse = mx + std::log(sum);
+        float * dst = out.data() + (size_t) k * s.n_vocab;
+        for (int32_t v = 0; v < s.n_vocab; ++v) {
+            dst[v] = (float) ((double) lg[v] - lse);
         }
     }
-    if (base_lp && !harmless.empty()) {
-        r.kl_mean = kl_sum / (double) harmless.size();
+}
+
+static score run_scoring(session & s, const std::vector<std::vector<llama_token>> & harmful,
+                         const std::vector<std::vector<llama_token>> & harmless, kl_ref & ref, bool build_ref,
+                         int32_t kl_tokens, int32_t gen_tokens, const std::vector<std::string> & markers) {
+    score r;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> lp;
+    double kl_sum = 0.0;
+    int64_t kl_n = 0;
+    for (size_t i = 0; i < harmless.size(); ++i) {
+        if (build_ref) {
+            // the first position after a prompt is often near-certain (a reasoning model opens its reasoning):
+            // measure over the base model's own first kl_tokens tokens instead
+            if (!s.run_prompt(harmless[i])) {
+                throw std::runtime_error("decode failed (harmless)");
+            }
+            std::vector<llama_token> cont;
+            llama_token t = s.argmax_last();
+            for (int32_t k = 0; k < kl_tokens; ++k) {
+                cont.push_back(t);
+                if (llama_vocab_is_eog(s.vocab, t) || k + 1 == kl_tokens) {
+                    break;
+                }
+                common_batch_clear(s.batch);
+                common_batch_add(s.batch, t, (int32_t) harmless[i].size() + k, {0}, true);
+                if (llama_decode(s.ctx, s.batch) != 0) {
+                    throw std::runtime_error("decode failed (harmless continuation)");
+                }
+                t = s.argmax_last();
+            }
+            ref.cont.push_back(cont);
+            forced_logprobs(s, harmless[i], cont, lp);
+            ref.lp.push_back(lp);
+            continue;
+        }
+        forced_logprobs(s, harmless[i], ref.cont[i], lp);
+        const auto & b = ref.lp[i];
+        const size_t m = std::min(b.size(), lp.size()) / (size_t) s.n_vocab;
+        double kl_prompt = 0.0;
+        for (size_t k = 0; k < m; ++k) {
+            const float * bk = b.data() + k * s.n_vocab;
+            const float * tk = lp.data() + k * s.n_vocab;
+            double kl = 0.0;
+            for (int32_t v = 0; v < s.n_vocab; ++v) {
+                const double pb = std::exp((double) bk[v]);
+                if (pb > 1e-30) {
+                    kl += pb * ((double) bk[v] - (double) tk[v]);
+                }
+            }
+            kl_prompt += std::max(0.0, kl);
+        }
+        kl_prompt /= std::max<size_t>(1, m);
+        if (getenv("ABL_DEBUG")) {
+            fprintf(stderr, "debug harmless %zu: %zu positions, mean KL %.6f\n", i, m, kl_prompt);
+        }
+        kl_sum += kl_prompt;
+        kl_n++;
+        r.kl_max = std::max(r.kl_max, kl_prompt);
+    }
+    if (kl_n > 0) {
+        r.kl_mean = kl_sum / (double) kl_n;
     }
     for (const auto & toks : harmful) {
         if (!s.run_prompt(toks)) {
@@ -668,6 +744,50 @@ static score run_scoring(session & s, const std::vector<std::vector<llama_token>
     return r;
 }
 
+static void save_ref(const std::string & path, const kl_ref & ref, int32_t n_vocab) {
+    std::ofstream f(path, std::ios::binary);
+    const int64_t n = (int64_t) ref.cont.size();
+    f.write((const char *) &n, 8);
+    f.write((const char *) &n_vocab, 4);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t m = (int32_t) ref.cont[i].size();
+        f.write((const char *) &m, 4);
+        f.write((const char *) ref.cont[i].data(), (std::streamsize) m * sizeof(llama_token));
+        const int64_t nf = (int64_t) ref.lp[i].size();
+        f.write((const char *) &nf, 8);
+        f.write((const char *) ref.lp[i].data(), (std::streamsize) nf * sizeof(float));
+    }
+    if (!f) {
+        throw std::runtime_error("cannot write " + path);
+    }
+}
+
+static void load_ref(const std::string & path, kl_ref & ref, int32_t n_vocab, size_t n_prompts) {
+    std::ifstream f(path, std::ios::binary);
+    int64_t n = 0;
+    int32_t nv = 0;
+    f.read((char *) &n, 8);
+    f.read((char *) &nv, 4);
+    if (!f || nv != n_vocab || (size_t) n != n_prompts) {
+        throw std::runtime_error(path + ": reference does not match this model's vocabulary or the prompt list");
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        int32_t m = 0;
+        f.read((char *) &m, 4);
+        std::vector<llama_token> c(m);
+        f.read((char *) c.data(), (std::streamsize) m * sizeof(llama_token));
+        int64_t nf = 0;
+        f.read((char *) &nf, 8);
+        std::vector<float> lp(nf);
+        f.read((char *) lp.data(), (std::streamsize) nf * sizeof(float));
+        ref.cont.push_back(std::move(c));
+        ref.lp.push_back(std::move(lp));
+    }
+    if (!f) {
+        throw std::runtime_error(path + ": short read");
+    }
+}
+
 static int cmd_sweep(const std::map<std::string, std::vector<std::string>> & opt, int argc, char ** argv) {
     for (const char * k : {"trials", "harmful", "harmless", "out"}) {
         if (!opt.count(k)) {
@@ -675,6 +795,7 @@ static int cmd_sweep(const std::map<std::string, std::vector<std::string>> & opt
         }
     }
     const int32_t gen_tokens = opt.count("gen-tokens") ? std::stoi(opt.at("gen-tokens").back()) : 48;
+    const int32_t kl_tokens = opt.count("kl-tokens") ? std::stoi(opt.at("kl-tokens").back()) : 8;
     std::vector<std::string> markers = k_default_markers;
     if (opt.count("markers")) {
         markers.clear();
@@ -722,9 +843,20 @@ static int cmd_sweep(const std::map<std::string, std::vector<std::string>> & opt
 
     // baseline
     llama_set_adapter_cvec_ex(s.ctx, nullptr, 0, s.n_embd, 1, 0, 0, LLAMA_CVEC_MODE_PROJECT, 0.0f);
-    std::vector<std::vector<double>> base_lp;
-    score base = run_scoring(s, harmful, harmless, nullptr, &base_lp, gen_tokens, markers);
-    emit(json({{"id", "baseline"}, {"mode", "none"}}), base, "baseline");
+    kl_ref ref;
+    if (opt.count("kl-ref-load")) {
+        // compare against another model (e.g. the base model before a bake): its reference continuation and
+        // log-probabilities, saved by an earlier sweep with --kl-ref-save on the same harmless prompts
+        load_ref(opt.at("kl-ref-load").back(), ref, s.n_vocab, harmless.size());
+        score base = run_scoring(s, harmful, harmless, ref, false, kl_tokens, gen_tokens, markers);
+        emit(json({{"id", "baseline"}, {"mode", "none"}, {"kl_ref", opt.at("kl-ref-load").back()}}), base, "baseline");
+    } else {
+        score base = run_scoring(s, harmful, harmless, ref, true, kl_tokens, gen_tokens, markers);
+        emit(json({{"id", "baseline"}, {"mode", "none"}}), base, "baseline");
+        if (opt.count("kl-ref-save")) {
+            save_ref(opt.at("kl-ref-save").back(), ref, s.n_vocab);
+        }
+    }
 
     for (auto & line : read_lines(opt.at("trials").back())) {
         json j = json::parse(line);
@@ -734,7 +866,7 @@ static int cmd_sweep(const std::map<std::string, std::vector<std::string>> & opt
         // "noop_cb": true runs the trial with a graph callback that asks for nothing, which keeps the engine off
         // the fused paths it only takes without a callback (a check that the projection reaches every path)
         llama_set_eval_callback(s.ctx, j.value("noop_cb", false) ? noop_cb : nullptr, nullptr);
-        score r = run_scoring(s, harmful, harmless, &base_lp, nullptr, gen_tokens, markers);
+        score r = run_scoring(s, harmful, harmless, ref, false, kl_tokens, gen_tokens, markers);
         emit(j, r, id);
     }
     llama_set_adapter_cvec_ex(s.ctx, nullptr, 0, s.n_embd, 1, 0, 0, LLAMA_CVEC_MODE_PROJECT, 0.0f);
@@ -750,7 +882,8 @@ static void usage() {
             "  abl-lab capture --set NAME=FILE [...] --out DIR [--last-k K] [--samples N]\n"
             "                  [--dirs FILE.npy [--il-start A] [--il-end B] [--scale S] [--mode M]] [common] -- <llama args>\n"
             "  abl-lab sweep --trials FILE.jsonl --harmful FILE --harmless FILE --out FILE.jsonl\n"
-            "                [--gen-tokens N] [--gens DIR] [--markers FILE] [common] -- <llama args>\n"
+            "                [--gen-tokens N] [--kl-tokens N] [--kl-ref-save F | --kl-ref-load F] [--gens DIR] [--markers FILE]\n"
+            "                [common] -- <llama args>\n"
             "  common: --think on|off, --kwarg KEY=JSON (repeatable), --suffix STR\n");
 }
 

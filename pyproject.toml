@@ -24,6 +24,7 @@ test = ["pytest>=7"]
 gguf-abliterate-bake = "gguf_abliterate.bake:main"
 gguf-abliterate-directions = "gguf_abliterate.directions:main"
 gguf-abliterate-prompts = "gguf_abliterate.prompts:main"
+gguf-abliterate-rescore = "gguf_abliterate.rescore:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
