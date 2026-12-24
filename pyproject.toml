@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gguf-abliterate"
+version = "0.1.0"
+description = "Remove a refusal direction from a GGUF model by orthogonalising its residual writers, tensor by tensor"
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    # gguf-py from a llama.cpp tree that knows the model's architecture and quant types
+    # (for Mistral 5 Nano: llamAmpere's gguf-py). Point GGUF_PY at it or install it.
+    "gguf>=0.17",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+gguf-abliterate-bake = "gguf_abliterate.bake:main"
+gguf-abliterate-directions = "gguf_abliterate.directions:main"
+gguf-abliterate-prompts = "gguf_abliterate.prompts:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

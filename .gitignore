@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.gguf
+*.npz
+*.npy
+.pytest_cache/
+*.egg-info/
+build/
+data/*.txt
+data/SOURCES.json
